@@ -1,0 +1,116 @@
+version: "3.8"
+
+x-airflow-common: &airflow-common
+  image: repob-airflow:0.1
+  restart: unless-stopped
+  env_file:
+    - .env
+  environment:
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+    AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "True"
+    AIRFLOW__LOGGING__LOGGING_LEVEL: INFO
+
+    # Airflow metadata DB
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD:-airflow}@airflow-db:5432/airflow
+
+    # Make dbt find profiles inside the container
+    DBT_PROFILES_DIR: /opt/airflow/dbt_profiles
+
+  user: "${AIRFLOW_UID:-50000}:${AIRFLOW_GID:-0}"
+  volumes:
+    - ./dags:/opt/airflow/dags
+    - ./logs:/opt/airflow/logs
+    - ./plugins:/opt/airflow/plugins
+    - ./dbt_project:/opt/airflow/dbt_project
+    - ./dbt_profiles:/opt/airflow/dbt_profiles
+  depends_on:
+    airflow-db:
+      condition: service_healthy
+
+services:
+  airflow-db:
+    image: postgres:15-alpine
+    container_name: airflow-db
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: ${AIRFLOW_DB_PASSWORD:-airflow}
+      POSTGRES_DB: airflow
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow -d airflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - airflow_db_data:/var/lib/postgresql/data
+    restart: unless-stopped
+
+  airflow-init:
+    <<: *airflow-common
+    container_name: airflow-init
+    restart: "no"
+    user: "0:0"
+    entrypoint: /bin/bash
+    command:
+      - -lc
+      - |
+        set -euo pipefail
+        /opt/airflow/scripts/bootstrap.sh
+
+        # Ensure the metadata DB URL exists in *this* shell and print it.
+        : "$${AIRFLOW__DATABASE__SQL_ALCHEMY_CONN:=postgresql+psycopg2://airflow:$${AIRFLOW_DB_PASSWORD:-airflow}@airflow-db:5432/airflow}"
+        echo "SQL_ALCHEMY_CONN=$${AIRFLOW__DATABASE__SQL_ALCHEMY_CONN}"
+
+        # Run Airflow DB commands as 'airflow', preserving the connection string.
+        runuser -u airflow -- env AIRFLOW__DATABASE__SQL_ALCHEMY_CONN="$${AIRFLOW__DATABASE__SQL_ALCHEMY_CONN}" bash -lc 'airflow db init || true'
+        runuser -u airflow -- env AIRFLOW__DATABASE__SQL_ALCHEMY_CONN="$${AIRFLOW__DATABASE__SQL_ALCHEMY_CONN}" bash -lc 'airflow db migrate'
+
+        # Create admin user idempotently (env preserved).
+        runuser -u airflow -- env AIRFLOW__DATABASE__SQL_ALCHEMY_CONN="$${AIRFLOW__DATABASE__SQL_ALCHEMY_CONN}" bash -lc \
+          "airflow users create \
+             --role Admin \
+             --username $${AIRFLOW_USERNAME:-airflow} \
+             --password $${AIRFLOW_PASSWORD:-airflow} \
+             --firstname Repo \
+             --lastname B \
+             --email admin@example.com || true"
+
+        echo "Airflow init complete."
+    depends_on:
+      airflow-db:
+        condition: service_healthy
+
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: airflow-webserver
+    depends_on:
+      airflow-db:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+    command: webserver
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8080/health || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: airflow-scheduler
+    depends_on:
+      airflow-db:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+    command: scheduler
+    healthcheck:
+      test: ["CMD-SHELL", "python -c 'import os; print(\"scheduler_ok\")'"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+
+volumes:
+  airflow_db_data:
